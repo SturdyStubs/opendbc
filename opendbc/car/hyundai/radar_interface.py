@@ -235,14 +235,14 @@ class RadarInterface(RadarInterfaceBase, RadarInterfaceExt):
   def __init__(self, CP, CP_SP):
     RadarInterfaceBase.__init__(self, CP, CP_SP)
     RadarInterfaceExt.__init__(self, CP, CP_SP)
-    self.pts: dict[int | HyundaiRadarTrackKey, structs.RadarData.RadarPoint] = {}
+    self.track_points: dict[HyundaiRadarTrackKey, structs.RadarData.RadarPoint] = {}
     detected_tracks = get_detected_radar_tracks(CP)
     self.radar_tracks_available = bool(detected_tracks)
     self.radar_tracks = detected_tracks
     self.radar_parsers = tuple(HyundaiRadarParserConfig(rt.spec, rt.bus, rt.end_addr, get_radar_can_parser(rt))
                                for rt in self.radar_tracks)
     self.seen_radar_addrs = {(rt.spec.name, rt.bus): set(rt.address_range) for rt in detected_tracks}
-    self.updated_messages: set[tuple[int, int]] = set()
+    self.radar_messages: set[tuple[int, int]] = set()
     self.pending_radar_can: dict[tuple[str, int], list] = {}
     self.active_radar_buses: dict[str, int] = {}
     self.trigger_msg = DEFAULT_RADAR_TRIGGER_MSG
@@ -331,7 +331,8 @@ class RadarInterface(RadarInterfaceBase, RadarInterfaceExt):
       self.CP_SP.flags |= HyundaiFlagsSP.RADAR_FULL_RADAR.value
 
     self.pts.clear()
-    self.updated_messages.clear()
+    self.track_points.clear()
+    self.radar_messages.clear()
     self.pending_radar_can.clear()
     self.active_radar_buses.clear()
 
@@ -352,20 +353,22 @@ class RadarInterface(RadarInterfaceBase, RadarInterfaceExt):
 
   def update(self, can_strings):
     if self.radar_off_can:
-      ret = super().update(None)
+      ret = super().update(can_strings)
       if ret is not None:
         ret.radarTracksAvailable = self.radar_tracks_available
       return ret
 
     if self.CP_SP.flags & HyundaiFlagsSP.RADAR_LEAD_ONLY and self.use_radar_interface_ext:
+      if self.rcp is None:
+        return None
       vls = self.rcp.update(can_strings)
-      self.updated_messages.update((0, addr) for addr in vls)
+      self.radar_messages.update((0, addr) for addr in vls)
 
-      if (0, self.trigger_msg) not in self.updated_messages:
+      if (0, self.trigger_msg) not in self.radar_messages:
         return None
 
-      rr = self._update(self.updated_messages)
-      self.updated_messages.clear()
+      rr = self._build_radar_data()
+      self.radar_messages.clear()
       return rr
 
     self._discover_radar_parsers(can_strings)
@@ -404,7 +407,7 @@ class RadarInterface(RadarInterfaceBase, RadarInterfaceExt):
       }
       if relevant_addrs:
         self.seen_radar_addrs.setdefault((radar_parser.spec.name, radar_parser.bus), set()).update(relevant_addrs)
-        self.updated_messages.update((radar_parser.bus, addr) for addr in relevant_addrs)
+        self.radar_messages.update((radar_parser.bus, addr) for addr in relevant_addrs)
         for timestamp in cycle_end_timestamps:
           if not radar_parser.cycle_timestamps or timestamp != radar_parser.cycle_timestamps[-1]:
             radar_parser.cycle_timestamps.append(timestamp)
@@ -413,8 +416,8 @@ class RadarInterface(RadarInterfaceBase, RadarInterfaceExt):
     if not radar_cycle_complete:
       return None
 
-    rr = self._update(self.updated_messages)
-    self.updated_messages.clear()
+    rr = self._build_radar_data()
+    self.radar_messages.clear()
     return rr
 
   def _radar_range_complete(self, radar_parser: HyundaiRadarParserConfig) -> bool:
@@ -487,14 +490,14 @@ class RadarInterface(RadarInterfaceBase, RadarInterfaceExt):
         if get_track_ts_nanos(radar_parser.parser, msg_name, radar_parser.spec, track_prefix) != 0 and \
            is_radar_track_valid(radar_parser.spec, msg, track_prefix):
           track_count += 1
-          if track_key not in self.pts:
-            self.pts[track_key] = structs.RadarData.RadarPoint()
-            self.pts[track_key].trackId = self.track_id
+          if track_key not in self.track_points:
+            self.track_points[track_key] = structs.RadarData.RadarPoint()
+            self.track_points[track_key].trackId = self.track_id
             self.track_id += 1
 
           full_variant = radar_parser.end_addr == radar_parser.spec.end_addr
           d_rel, y_rel, v_rel = decode_radar_track(radar_parser.spec, msg, track_prefix)
-          pt = self.pts[track_key]
+          pt = self.track_points[track_key]
           pt.dRel = d_rel
           pt.yRel = y_rel
           pt.vRel = v_rel
@@ -506,11 +509,11 @@ class RadarInterface(RadarInterfaceBase, RadarInterfaceExt):
           pt.sourceAddress = addr
           pt.sourceBus = radar_parser.bus
           pt.trackAge = int(msg[f"{track_prefix}AGE"]) if has_track_metadata else min(pt.trackAge + 1, 65535)
-        elif track_key in self.pts:
-          del self.pts[track_key]
+        elif track_key in self.track_points:
+          del self.track_points[track_key]
     return track_count
 
-  def _update(self, updated_messages):
+  def _build_radar_data(self):
     ret = structs.RadarData()
     ret.radarTracksAvailable = self.radar_tracks_available
 
@@ -546,5 +549,5 @@ class RadarInterface(RadarInterfaceBase, RadarInterfaceExt):
       "bus": radar_parser.bus,
       "trackCount": track_count,
     } for radar_parser, track_count in active_radar_sources]
-    ret.points = list(self.pts.values())
+    ret.points = list(self.track_points.values())
     return ret
